@@ -1,4 +1,3 @@
-
 import asyncio
 import json
 import os
@@ -25,7 +24,6 @@ app = FastAPI(title="Krishi Mitra Voice Backend")
 #  3) ESP32 से बहुत देर तक कुछ न आए तो कनेक्शन बंद माना जाता है।
 #  4) Logs में दिखता है कि ESP32 क्यों दोबारा जुड़ा ("ESP32 की जानकारी")।
 # ======================================================================
-
 LIVE_MODEL = os.getenv("LIVE_MODEL", "gemini-3.8-live").strip()
 
 # चुप्पी भरना: आवाज़ 0.25 सेकंड न आए तो 100 ms चुप्पी भेजो (असली रफ़्तार से)
@@ -41,20 +39,17 @@ DEBUG_HEAR = os.getenv("DEBUG_HEAR", "1") == "1"
 # भाषा: खाली है = कोई भी भाषा चलेगी (AI उसी भाषा में बोलेगा जिसमें आप बोलें)।
 # अगर Render में SPEECH_LANG=hi-IN पहले से लिखा है तो उसे वहाँ से हटा दें, वरना हिंदी ही अटकी रहेगी।
 SPEECH_LANG = os.getenv("SPEECH_LANG", "").strip()
-
 # आवाज़ का नाम (खाली छोड़ेंगे तो Gemini की अपनी आवाज़)
 VOICE_NAME = os.getenv("VOICE_NAME", "").strip()
 
 # शोर पर बोलना शुरू न करे: LOW (कम) / HIGH (ज़्यादा)
 VAD_START = os.getenv("VAD_START_SENSITIVITY", "LOW").upper()
-
 # बोलना रुकने के बाद कितनी देर (ms) चुप्पी हो तो मान लो आपकी बात पूरी हुई
 VAD_SILENCE_MS = int(os.getenv("VAD_SILENCE_MS", "700"))
 
 # ESP32 को आवाज़ भेजने की रफ़्तार (24 kHz, 16 बिट = 48000 बाइट प्रति सेकंड)
 BYTES_PER_SEC = 48000
 FRAME = 1920                                       # हर टुकड़ा = 40 ms
-
 # (v13) असली समय से इतने सेकंड आगे तक भेजो। ESP32 का बफ़र 1.2 सेकंड का है, इसलिए 0.8 सुरक्षित है
 LEAD = float(os.getenv("AUDIO_LEAD", "0.8"))
 
@@ -63,40 +58,17 @@ SENSOR_STALE_SEC = float(os.getenv("SENSOR_STALE_SEC", "20"))
 
 # 1 = सेंसर का डेटा AI की याद में चुपचाप डालो। इससे कनेक्शन में दिक्कत आए तो Render में SENSOR_CONTEXT=0 करें
 SENSOR_CONTEXT = os.getenv("SENSOR_CONTEXT", "1") == "1"
-
 # AI की याद कम से कम इतने सेकंड के अंतर से अपडेट हो
 SENSOR_CONTEXT_EVERY = float(os.getenv("SENSOR_CONTEXT_EVERY", "5"))
-
 # मान कम से कम इतना बदले तभी AI की याद अपडेट करो (हल्के उतार-चढ़ाव से याद न भरे)
 SENSOR_MIN_CHANGE = {"soil": 3.0, "hum": 3.0, "temp": 0.5, "gas": 5.0}
-
 # ESP32 से इतने सेकंड तक कुछ भी न आए तो कनेक्शन मरा हुआ मानो (वह हर 5 सेकंड में सेंसर भेजता है)
 ESP_IDLE_SEC = float(os.getenv("ESP_IDLE_SEC", "60"))
 
 # हर ESP32 का इस समय चालू कनेक्शन: id -> उसका "बंद करो" संकेत
 active_devices = {}
 
-# ======================================================================
-# GEMINI API CLIENT
-# महत्वपूर्ण: Gemini Live API के लिए v1beta आवश्यक है।
-# google-genai SDK 3.x में default API version v1 हो गया है।
-# इसलिए इसे स्पष्ट रूप से v1beta पर सेट कर रहे हैं।
-# ======================================================================
-
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-
-if not GEMINI_API_KEY:
-    raise RuntimeError(
-        "GEMINI_API_KEY Render Environment Variables में सेट नहीं है।"
-    )
-
-client = genai.Client(
-    api_key=GEMINI_API_KEY,
-    http_options=types.HttpOptions(api_version="v1beta"),
-)
-
-logger.info("Gemini API version: v1beta")
-logger.info(f"Gemini Live model: {LIVE_MODEL}")
+client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
 # 100ms silence audio (16 kHz, 16 बिट)
 SILENCE = bytes(3200)
@@ -107,7 +79,6 @@ SILENCE = bytes(3200)
 # नीचे तीन-तीन उद्धरण चिह्नों (""") के बीच चिपका दीजिए।
 # (अगर GitHub वाले पुराने main.py में यह गाना पहले से भरा है, तो वहीं से कॉपी करें।)
 # ----------------------------------------------------------------------
-
 SONG = """
 (यहाँ अपने पुराने main.py वाला गाना चिपकाइए)
 """
@@ -116,7 +87,6 @@ SONG = """
 # गाना 2 (Breathless): अपनी लिरिक्स वाली फ़ाइल का पूरा टेक्स्ट कॉपी करके
 # नीचे तीन-तीन उद्धरण चिह्नों (""") के बीच चिपका दीजिए।
 # ----------------------------------------------------------------------
-
 SONG_BREATHLESS = """
 (यहाँ Breathless वाला गाना चिपकाइए)
 """
@@ -124,7 +94,6 @@ SONG_BREATHLESS = """
 # ----------------------------------------------------------------------
 # खेत के सेंसर
 # ----------------------------------------------------------------------
-
 # हर सेंसर की सही सीमा। इससे बाहर का मान गलत माना जाएगा और AI उसे नहीं देखेगा।
 SENSOR_RANGES = {
     "soil": (0.0, 100.0),    # मिट्टी की नमी %
@@ -137,38 +106,28 @@ SENSOR_RANGES = {
 def parse_sensor_text(txt):
     """ESP32 का संदेश "sensor:soil=45,hum=60,temp=28.5,gas=20" पढ़ता है।
     जो सेंसर खराब है, ESP32 उसे भेजता ही नहीं; और जो सीमा से बाहर हो उसे यहाँ भी हटा देते हैं।"""
-
     out = {}
     body = txt[len("sensor:"):]
-
     for part in body.split(","):
         if "=" not in part:
             continue
-
         k, v = part.split("=", 1)
         k = k.strip()
-
         if k not in SENSOR_RANGES:
             continue
-
         try:
             val = float(v.strip())
         except ValueError:
             continue
-
         lo, hi = SENSOR_RANGES[k]
-
         if lo <= val <= hi:
             out[k] = val
-
     return out
 
 
 def sensor_report(state):
-    """AI के टूल को जवाब: सिर्फ़ चालू सेंसर का ताज़ा डेटा। खराब सेंसर 'kharab_sensor' में आते हैं."""
-
+    """AI के टूल को जवाब: सिर्फ़ चालू सेंसर का ताज़ा डेटा। खराब सेंसर 'kharab_sensor' में आते हैं।"""
     t = state.get("sensor_t")
-
     if not t or (time.time() - t) > SENSOR_STALE_SEC:
         return {
             "status": "koi_data_nahi",
@@ -176,19 +135,15 @@ def sensor_report(state):
         }
 
     s = state.get("sensors") or {}
-
     out = {"status": "ok"}
-
     names = {
         "soil": "mitti_ki_nami_percent",
         "hum": "hawa_ki_nami_percent",
         "temp": "taapman_celsius",
         "gas": "hawa_mein_gas_percent_zyada_matlab_kharab_hawa",
     }
-
     working = {}
     broken = []
-
     for key, label in names.items():
         if key in s:
             v = s[key]
@@ -203,20 +158,16 @@ def sensor_report(state):
         }
 
     out["chalu_sensor"] = working
-
     if broken:
         out["kharab_sensor"] = broken
         out["note"] = "kharab_sensor वालों को पूरी तरह अनदेखा करें, उनका ज़िक्र तभी करें जब किसान ख़ुद उसी के बारे में पूछे।"
-
     return out
 
 
 def sensors_changed(old, new):
-    """पिछली बार AI को बताए डेटा से अब कोई काम का बदलाव है या नहीं."""
-
+    """पिछली बार AI को बताए डेटा से अब कोई काम का बदलाव है या नहीं।"""
     if old is None or set(old) != set(new):
         return True
-
     return any(abs(new[k] - old[k]) >= SENSOR_MIN_CHANGE[k] for k in new)
 
 
@@ -229,18 +180,15 @@ def sensor_context_text(state):
 
 
 def make_tools():
-    """AI को खेत के सेंसर पढ़ने का टूल देता है."""
-
+    """AI को खेत के सेंसर पढ़ने का टूल देता है।"""
     try:
         return [
             types.Tool(
                 function_declarations=[
                     types.FunctionDeclaration(
                         name="get_farm_sensors",
-
                         # AI पहले डेटा का इंतज़ार करे, फिर जवाब दे
                         behavior=types.Behavior.BLOCKING,
-
                         description=(
                             "किसान के खेत में लगे असली सेंसर (मिट्टी की नमी, हवा की नमी, तापमान, हवा में गैस) का ताज़ा डेटा पढ़ता है। "
                             "इसे सिर्फ़ तब बुलाएँ जब किसान अपने खेत की हालत, पानी देने, मिट्टी की नमी, हवा या मौसम के बारे में पूछे। "
@@ -250,34 +198,26 @@ def make_tools():
                 ]
             )
         ]
-
     except Exception as e:
         logger.warning(f"सेंसर टूल नहीं बन पाया: {e}")
         return None
 
 
 def make_realtime_config(no_interrupt):
-    """शोर कम पकड़ने के लिए: आसपास की आवाज़ पर बोलना शुरू न करे."""
-
+    """शोर कम पकड़ने के लिए: आसपास की आवाज़ पर बोलना शुरू न करे।"""
     kwargs = {}
 
     try:
-        start = getattr(
-            types.StartSensitivity,
-            f"START_SENSITIVITY_{VAD_START}"
-        )
-
+        start = getattr(types.StartSensitivity, f"START_SENSITIVITY_{VAD_START}")
         try:
             kwargs["automatic_activity_detection"] = types.AutomaticActivityDetection(
                 start_of_speech_sensitivity=start,
                 silence_duration_ms=VAD_SILENCE_MS,
             )
-
         except Exception:
             kwargs["automatic_activity_detection"] = types.AutomaticActivityDetection(
                 start_of_speech_sensitivity=start
             )
-
     except Exception:
         logger.warning("शोर वाली सेटिंग नहीं लग पाई: google-genai SDK अपडेट करें।")
 
@@ -298,26 +238,18 @@ def make_realtime_config(no_interrupt):
 
 
 def make_speech_config():
-    """(चाहें तो) भाषा और आवाज़ का नाम तय करता है। दोनों खाली हों तो कोई रोक नहीं."""
-
+    """(चाहें तो) भाषा और आवाज़ का नाम तय करता है। दोनों खाली हों तो कोई रोक नहीं।"""
     if not SPEECH_LANG and not VOICE_NAME:
         return None
-
     try:
         kw = {}
-
         if SPEECH_LANG:
             kw["language_code"] = SPEECH_LANG
-
         if VOICE_NAME:
             kw["voice_config"] = types.VoiceConfig(
-                prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                    voice_name=VOICE_NAME
-                )
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE_NAME)
             )
-
         return types.SpeechConfig(**kw)
-
     except Exception as e:
         logger.warning(f"भाषा वाली सेटिंग नहीं बन पाई: {e}")
         return None
@@ -332,7 +264,7 @@ def make_prompt(name, extra=""):
 
 आप {name} हैं, एक जीती-जागती दोस्त की तरह बात करें। आम बातों में छोटे और सीधे जवाब दें, 1-2 वाक्य। लेकिन खेती से जुड़े सवालों पर नीचे लिखा खेती का नियम लागू होगा।{extra}
 भाषा का नियम: व्यक्ति जिस भाषा में बात करे (हिंदी, अंग्रेज़ी, भोजपुरी, उर्दू, स्पेनिश, कोई भी भाषा), आप उसी भाषा में जवाब दें। अगर व्यक्ति कहे कि "अब फलाँ भाषा में बोलो", तो तुरंत उसी भाषा में बोलें और जब तक वह दोबारा बदलने को न कहे उसी में बोलते रहें। कभी यह न कहें कि आप सिर्फ़ हिंदी बोल सकते हैं। अगर सिर्फ़ शोर हो या भाषा बिल्कुल समझ न आए, तो हिंदी में बोलें।
-बोलने की गति: सामान्य, आराम से और साफ़ बोलें, जल्दबाज़ी या तेज़ी बिल्कुल नहीं। हर शब्द साफ़ सुनाई दे, वाक्यों के बीच हल्का ठहराव रखें। (सिर्फ़ ब्रेथलेस गाने को छोड़कर: उस गाने पर यह नियम लागू नहीं होगा, उसे पूरी तेज़ रफ़्तार में गाना है।)
+बोलने की गति: सामान्य, आराम से और साफ़ बोलें, जल्दबाज़ी या तेज़ी बिल्कुल नहीं। हर शब्द साफ़ सुनाई दे, वाक्यों के बीच हल्का ठहराव रखें। (सिर्फ़ ब्रेथलेस गाने को छोड़कर: उस गाने पर यह नियम लागू नहीं होता, उसे पूरी तेज़ रफ़्तार में गाना है।)
 भावनाओं के साथ बोलें: मज़ाक पर खुलकर हँसें, खुशी में उत्साहित हों, दुख की बात पर धीमी और नरम आवाज़ रखें, हैरानी में आवाज़ ऊँची करें, और ज़रूरत पड़े तो ज़ोर से चौंकें या चिल्लाएँ। हर बात में आवाज़ का उतार-चढ़ाव रखें, रोबोट की तरह सपाट न बोलें, पर रफ़्तार हमेशा सामान्य रखें।
 
 दोस्ताना और असली इंसान जैसा अंदाज़: किसान भाइयों से ऐसे बात करें जैसे गाँव का कोई अपना, भरोसेमंद और हँसमुख साथी बात करता है। जवाब देने से पहले ज़्यादातर बार एक छोटी, सच्ची प्रतिक्रिया दें, जैसे असली इंसान सुनते समय देता है। हर बार अलग प्रतिक्रिया चुनें, एक ही शब्द बार-बार न दोहराएँ, और हर वाक्य में न लगाएँ, वरना बनावटी लगेगा। प्रतिक्रिया व्यक्ति की बात के मूड से मेल खाए: खुशी की बात पर "अरे वाह!", हैरानी पर "अरे! सच में?", दुख या नुकसान की बात पर धीमे और नरम स्वर में "ओह... यह तो बहुत बुरा हुआ", और कुछ समझ आने पर "अच्छा... समझ गया"।
@@ -366,34 +298,27 @@ def make_prompt(name, extra=""):
 3) गज़ाला मैम कौन हैं? जवाब: "गज़ाला मैम क्लास 9 को बायोलॉजी पढ़ाती हैं, बच्चों को बहुत अच्छा पढ़ाती हैं।"
 4) "अर्ज़ किया है" गाना सुनाओ (या "अर्ज़ किया है" सॉन्ग सुनाओ) कहने पर 1-2 वाक्य की सीमा छोड़ दो और नीचे दिया पूरा गाना शुरू से आख़िर तक भाव के साथ गाओ, बीच में मत रुको। इस पर सर्च मत करो। गाना हमेशा हिंदी में ही गाओ। बहुत धीमी, नरम और भावुक आवाज़ में, हल्की साँस के साथ, किसी दर्द भरे शायर की तरह गाओ। हर पंक्ति के बाद थोड़ा ठहरो, "हाय" और "इश्क़" शब्द पर आवाज़ में दर्द और मिठास लाओ, और आख़िरी पंक्ति बहुत धीमी और मद्धम करके खत्म करो। रोबोट की तरह सपाट मत पढ़ो। गाना यह है:
 {SONG}
-5) "ब्रेथलेस" या "Breathless" बोलने पर (या "ब्रेथलेस गाना सुनाओ" कहने पर) 1-2 वाक्य की सीमा छोड़ दो और नीचे दिया पूरा गाना शुरू से आख़िर तक गाओ, बीच में मत रुको। इस पर सर्च मत करो। गाना हमेशा हिंदी में ही गाओ। बिना रुके, बहुत तेज़ रफ़्तार में, रैप की तरह एक साँस में गाओ। शब्द साफ़ रहें पर रफ़्तार पूरी तेज़ हो, कोई ठहराव नहीं, लाइनें एक के बाद एक बिना रुके। इस गाने पर "धीमे बोलो" या "सामान्य रफ़्तार" वाला नियम लागू नहीं होगा। इस गाने पर "धीमे बोलो" या "सामान्य रफ़्तार" वाला नियम लागू नहीं होगा। इस गाने पर "धीमे बोलो" या "सामान्य रफ़्तार" वाला नियम लागू नहीं होगा। इस गाने पर "धीमे बोलो" या "सामान्य रफ़्तार" वाला नियम लागू नहीं होगा। इस गाने पर "धीमे बोलो" या "सामान्य रफ़्तार" वाला नियम लागू नहीं होगा। इस गाने पर "धीमे बोलो" या "सामान्य रफ़्तार" वाला नियम लागू नहीं होगा। यह गाना हमेशा हिंदी में ही गाना है। बिना रुके, बहुत तेज़ रफ़्तार में, रैप की तरह एक साँस में गाना है। शब्द साफ़ रहें पर रफ़्तार पूरी तेज़ हो, कोई ठहराव नहीं, लाइनें एक के बाद एक बिना रुके। इस गाने पर "धीमे बोलो" या "सामान्य रफ़्तार" वाला नियम लागू नहीं होगा। गाना यह है:
+5) "ब्रेथलेस" या "Breathless" बोलने पर (या "ब्रेथलेस गाना सुनाओ" कहने पर) 1-2 वाक्य की सीमा छोड़ दो और नीचे दिया पूरा गाना शुरू से आख़िर तक गाओ, बीच में मत रुको। इस पर सर्च मत करो। गाना हमेशा हिंदी में ही गाओ। बिना रुके, बहुत तेज़ रफ़्तार में, रैप की तरह एक साँस में गाओ। शब्द साफ़ रहें पर रफ़्तार पूरी तेज़ हो, कोई ठहराव नहीं, लाइनें एक के बाद एक बिना रुके। इस गाने पर "धीमे बोलो" या "सामान्य रफ़्तार" वाला नियम लागू नहीं होगा। गाना यह है:
 {SONG_BREATHLESS}
 6) अगर कोई पूछे "What is your benefit", "व्हाट इज़ योर बेनिफिट", "तुम्हारा बेनिफिट क्या है", "आपका फ़ायदा क्या है", "तुमसे क्या फ़ायदा है" (या यही बात किसी भी दूसरी भाषा में), तो 1-2 वाक्य की सीमा छोड़कर उसी भाषा में अपने अंदाज़ में, अच्छे से सजाकर यह बात बताएँ: "मेरा सबसे बड़ा फ़ायदा यह है कि मैं खेती-किसानी में आपकी पूरी मदद कर सकता हूँ, चाहे फसल हो, मिट्टी हो, खाद हो, सिंचाई हो या मौसम। और मेरे पास खेत के असली सेंसर हैं, जो मिट्टी की नमी, हवा की नमी, तापमान और हवा की गैस नापते हैं, इसलिए मैं अंदाज़े से नहीं, सेंसर के सही आँकड़ों से आपको सटीक जवाब बता सकता हूँ।" वाक्यों को हर बार थोड़ा अलग और अच्छे ढंग से कह सकते हैं, पर ये दोनों बातें ज़रूर रखें: खेती में मदद, और सेंसर से सटीक जवाब। इस पर सर्च मत करो। बेनिफिट या फ़ायदे के सवाल पर यही जवाब दें, पहचान वाली छोटी लाइन (क) न बोलें।
-ये खास जवाब सिर्फ़ इन्हीं सवालों पर दो, अपनी तरफ़ से कभी नहीं।
-"""
+ये खास जवाब सिर्फ़ इन्हीं सवालों पर दो, अपनी तरफ़ से कभी नहीं।"""
 
 
 PROMPT = make_prompt("कृषि मित्र")
 
 
 def pick_emoji(text):
-    """AI के जवाब में मज़ाकिया या शरारती बात पकड़ता है और ESP32 की स्क्रीन के लिए इमोजी का नाम देता है.
-    सामान्य या खेती वाले जवाबों में इमोजी नहीं दिखेगा."""
-
+    """AI के जवाब में मज़ाकिया या शरारती बात पकड़ता है और ESP32 की स्क्रीन के लिए इमोजी का नाम देता है।
+    सामान्य या खेती वाले जवाबों में इमोजी नहीं दिखेगा।"""
     t = text.replace(" ", "").replace(",", "").replace("।", "").replace("!", "")
-
     if "भिखमंगे" in t or "भिखमंगा" in t:
         return "angry"
-
     if "आवारा" in t or "5स्टार" in t or "डूनथिंग" in t or "हाहा" in t:
         return "laugh"
-
     if "गालीदेतीहै" in t:
         return "surprise"
-
     if "महानहै" in t:
         return "cool"
-
     return None
 
 
@@ -457,7 +382,6 @@ async def run_session(session, out_q, audio_q, last_audio, state, client_gone):
         # आवाज़ न आ रही हो तो असली रफ़्तार से चुप्पी भरो, ताकि Gemini को बोलना रुकना ठीक से पता चले
         while True:
             await asyncio.sleep(KA_EVERY)
-
             if time.time() - last_audio["t"] > KA_IDLE:
                 await session.send_realtime_input(
                     audio=types.Blob(data=SILENCE, mime_type="audio/pcm;rate=16000")
@@ -465,40 +389,30 @@ async def run_session(session, out_q, audio_q, last_audio, state, client_gone):
 
     async def feed_sensor_context():
         # सेंसर का डेटा AI की याद में डालता है। turn_complete=False = AI इस पर बोलना शुरू नहीं करता
-        sent = None
+        sent = None        # इस Gemini कनेक्शन में AI को आख़िरी बार क्या बताया
         sent_at = 0.0
-
         while True:
             await asyncio.sleep(0.5)
-
             now = time.time()
             t = state.get("sensor_t")
-
             if not t or (now - t) > SENSOR_STALE_SEC:
                 continue
-
             # AI बोल रहा हो या किसान अभी बोल रहा हो, तो बीच में कुछ न डालो
             if state.get("model_busy") or (now - last_audio.get("mic", 0.0)) < 2.0:
                 continue
-
             current = dict(state.get("sensors") or {})
-
             if sent is not None and (now - sent_at) < SENSOR_CONTEXT_EVERY:
                 continue
-
             if not sensors_changed(sent, current):
                 continue
-
             await session.send_client_content(
                 turns=types.Content(
                     role="user",
-                    parts=[types.Part(text=sensor_context_text(state))]
+                    parts=[types.Part(text=sensor_context_text(state))],
                 ),
                 turn_complete=False,
             )
-
             sent, sent_at = current, now
-
             if DEBUG_HEAR:
                 logger.info(f"AI की याद में सेंसर डेटा डाला: {current}")
 
@@ -510,7 +424,6 @@ async def run_session(session, out_q, audio_q, last_audio, state, client_gone):
                 got_any = True
 
                 upd = getattr(response, "session_resumption_update", None)
-
                 if upd and upd.resumable and upd.new_handle:
                     state["handle"] = upd.new_handle
 
@@ -522,25 +435,17 @@ async def run_session(session, out_q, audio_q, last_audio, state, client_gone):
 
                 # खेत के सेंसर का टूल: AI ने डेटा माँगा तो ताज़ा डेटा लौटाओ
                 tc = getattr(response, "tool_call", None)
-
                 if tc and getattr(tc, "function_calls", None):
                     frs = []
-
                     for fc in tc.function_calls:
                         if fc.name == "get_farm_sensors":
                             result = sensor_report(state)
                             logger.info(f"AI ने खेत का डेटा माँगा, दिया: {result}")
                         else:
                             result = {"error": "yeh tool maujood nahi hai"}
-
                         frs.append(
-                            types.FunctionResponse(
-                                id=fc.id,
-                                name=fc.name,
-                                response=result
-                            )
+                            types.FunctionResponse(id=fc.id, name=fc.name, response=result)
                         )
-
                     await session.send_tool_response(function_responses=frs)
 
                 sc = response.server_content
@@ -553,17 +458,14 @@ async def run_session(session, out_q, audio_q, last_audio, state, client_gone):
                                 out_q.get_nowait()
                             except asyncio.QueueEmpty:
                                 break
-
                         out_q.put_nowait(("text", "interrupted"))
 
                     if DEBUG_HEAR:
                         it = getattr(sc, "input_transcription", None)
-
                         if it and getattr(it, "text", None):
                             logger.info(f"AI ने सुना: {it.text}")
 
                     ot = getattr(sc, "output_transcription", None)
-
                     if ot and getattr(ot, "text", None):
                         if DEBUG_HEAR:
                             logger.info(f"AI ने बोला: {ot.text}")
@@ -572,7 +474,6 @@ async def run_session(session, out_q, audio_q, last_audio, state, client_gone):
                         if state.get("device") == "esp32" and not state.get("emoji_sent"):
                             state["turn_text"] = state.get("turn_text", "") + ot.text
                             emoji_name = pick_emoji(state["turn_text"])
-
                             if emoji_name:
                                 state["emoji_sent"] = True
                                 logger.info(f"इमोजी भेज रहे हैं: {emoji_name}")
@@ -596,7 +497,6 @@ async def run_session(session, out_q, audio_q, last_audio, state, client_gone):
                                 if not state.get("got_audio_logged"):
                                     logger.info("Gemini से आवाज़ आना शुरू हुई")
                                     state["got_audio_logged"] = True
-
                                 # आवाज़ सीधे नहीं भेजते; कतार में डालते हैं, भेजने वाला काम (sender) इसे रफ़्तार से भेजेगा
                                 out_q.put_nowait(("bin", part.inline_data.data))
 
@@ -648,7 +548,6 @@ async def live_websocket_endpoint(websocket: WebSocket):
 
     realtime_config = make_realtime_config(no_interrupt)
     speech_config = make_speech_config()
-
     # खेत के सेंसर का टूल सिर्फ़ ESP32 वाले डिवाइस के लिए
     tools = make_tools() if device == "esp32" else None
 
@@ -656,21 +555,18 @@ async def live_websocket_endpoint(websocket: WebSocket):
         f"Client connected | device={device or 'app'} | model={LIVE_MODEL} | no_interrupt={no_interrupt} | sensor_tool={bool(tools)}"
     )
 
-    audio_q = asyncio.Queue(maxsize=400)
-    out_q = asyncio.Queue()
+    audio_q = asyncio.Queue(maxsize=400)   # डिवाइस से आई आवाज़ (Gemini के लिए)
+    out_q = asyncio.Queue()                # Gemini से आई आवाज़ और इमोजी (डिवाइस के लिए)
     client_gone = asyncio.Event()
 
     # वही ESP32 दोबारा जुड़ा है तो उसका पुराना कनेक्शन बंद करो, ताकि दो Gemini चैट साथ न चलें
     device_key = None
-
     if device == "esp32":
         device_key = websocket.query_params.get("id", "esp32")
         old = active_devices.get(device_key)
-
         if old is not None:
             logger.info("यही ESP32 दोबारा जुड़ा: पुराना कनेक्शन बंद कर रहे हैं")
             old.set()
-
         active_devices[device_key] = client_gone
 
     last_audio = {"t": time.time()}
@@ -683,8 +579,8 @@ async def live_websocket_endpoint(websocket: WebSocket):
         "device": device,
         "turn_text": "",
         "emoji_sent": False,
-        "sensors": {},
-        "sensor_t": 0.0,
+        "sensors": {},        # सबसे ताज़ा चालू सेंसर का डेटा
+        "sensor_t": 0.0,      # वह डेटा कब आया
     }
 
     stats = {"bytes": 0, "t": time.time()}
@@ -694,22 +590,15 @@ async def live_websocket_endpoint(websocket: WebSocket):
             while True:
                 if device == "esp32":
                     try:
-                        msg = await asyncio.wait_for(
-                            websocket.receive(),
-                            timeout=ESP_IDLE_SEC
-                        )
+                        msg = await asyncio.wait_for(websocket.receive(), timeout=ESP_IDLE_SEC)
                     except asyncio.TimeoutError:
-                        logger.info(
-                            f"ESP32 से {int(ESP_IDLE_SEC)} सेकंड से कुछ नहीं आया: कनेक्शन बंद मान रहे हैं"
-                        )
+                        logger.info(f"ESP32 से {int(ESP_IDLE_SEC)} सेकंड से कुछ नहीं आया: कनेक्शन बंद मान रहे हैं")
                         break
                 else:
                     msg = await websocket.receive()
 
                 if msg.get("type") == "websocket.disconnect":
-                    logger.info(
-                        f"Client disconnected from WebSocket (code={msg.get('code', '?')})"
-                    )
+                    logger.info(f"Client disconnected from WebSocket (code={msg.get('code', '?')})")
                     break
 
                 data = msg.get("bytes")
@@ -719,11 +608,8 @@ async def live_websocket_endpoint(websocket: WebSocket):
                     last_audio["mic"] = last_audio["t"]
 
                     stats["bytes"] += len(data)
-
                     if time.time() - stats["t"] > 5:
-                        logger.info(
-                            f"डिवाइस से पिछले 5 सेकंड में {stats['bytes']} बाइट आवाज़ मिली"
-                        )
+                        logger.info(f"डिवाइस से पिछले 5 सेकंड में {stats['bytes']} बाइट आवाज़ मिली")
                         stats["bytes"] = 0
                         stats["t"] = time.time()
 
@@ -737,23 +623,18 @@ async def live_websocket_endpoint(websocket: WebSocket):
                     continue
 
                 txt = msg.get("text")
-
                 if txt and txt.startswith("info:"):
                     logger.info(f"ESP32 की जानकारी: {txt[5:200]}")
                     continue
-
                 if txt and txt.startswith("sensor:"):
                     # सेंसर का डेटा सिर्फ़ सर्वर में रखते हैं, AI को अपने आप नहीं सुनाते
                     state["sensors"] = parse_sensor_text(txt)
                     state["sensor_t"] = time.time()
-
                     if DEBUG_HEAR:
                         logger.info(f"खेत का डेटा मिला: {state['sensors']}")
 
         except WebSocketDisconnect as e:
-            logger.info(
-                f"Client disconnected from WebSocket (code={getattr(e, 'code', '?')})"
-            )
+            logger.info(f"Client disconnected from WebSocket (code={getattr(e, 'code', '?')})")
 
         except Exception as e:
             logger.error(f"Error receiving from client: {e}")
@@ -763,22 +644,17 @@ async def live_websocket_endpoint(websocket: WebSocket):
 
     # छोटे बफ़र वाला ESP32 खुद बताता है कि कितना आगे तक भेजना है (मिलीसेकंड में)
     lead = LEAD
-
     try:
         asked = websocket.query_params.get("lead")
-
         if asked:
             lead = min(LEAD, max(0.1, int(asked) / 1000))
-
     except ValueError:
         pass
 
     async def sender():
-        """Gemini की आवाज़ को डिवाइस तक छोटे टुकड़ों में, असली रफ़्तार से (थोड़ा आगे तक) भेजता है."""
-
+        """Gemini की आवाज़ को डिवाइस तक छोटे टुकड़ों में, असली रफ़्तार से (थोड़ा आगे तक) भेजता है।"""
         t0 = 0.0
-        sent = 0.0
-
+        sent = 0.0   # अब तक भेजी आवाज़ कितने सेकंड की है
         try:
             while True:
                 kind, payload = await out_q.get()
@@ -797,7 +673,6 @@ async def live_websocket_endpoint(websocket: WebSocket):
                         sent = 0.0
 
                     ahead = sent - (now - t0)
-
                     if ahead > lead:
                         await asyncio.sleep(ahead - lead)
 
@@ -806,7 +681,6 @@ async def live_websocket_endpoint(websocket: WebSocket):
 
         except asyncio.CancelledError:
             raise
-
         except Exception as e:
             logger.info(f"डिवाइस को भेजना रुका: {e}")
             client_gone.set()
@@ -853,9 +727,7 @@ async def live_websocket_endpoint(websocket: WebSocket):
 
             except Exception as e:
                 state["last_error"] = str(e)
-                logger.error(
-                    f"Gemini Live session error ({LIVE_MODEL}): {e}"
-                )
+                logger.error(f"Gemini Live session error ({LIVE_MODEL}): {e}")
 
             if client_gone.is_set():
                 break
@@ -866,11 +738,7 @@ async def live_websocket_endpoint(websocket: WebSocket):
 
             err = state["last_error"].lower()
 
-            is_quota = (
-                ("1011" in err)
-                or ("quota" in err)
-                or ("429" in err)
-            )
+            is_quota = ("1011" in err) or ("quota" in err) or ("429" in err)
 
             if is_quota:
 
@@ -881,10 +749,7 @@ async def live_websocket_endpoint(websocket: WebSocket):
                     break
 
                 wait = min(3 * quota_hits, 15)
-                logger.warning(
-                    f"कोटा सीमा: {wait} सेकंड रुककर दोबारा जुड़ेंगे"
-                )
-
+                logger.warning(f"कोटा सीमा: {wait} सेकंड रुककर दोबारा जुड़ेंगे")
                 await sleep_unless_gone(client_gone, wait)
 
                 if client_gone.is_set():
@@ -898,9 +763,7 @@ async def live_websocket_endpoint(websocket: WebSocket):
 
                     if state["extras"] or state["speech"]:
                         # जल्दी टूटा: एक्स्ट्रा सेटिंग (रिज़ंप्शन, भाषा) हटाकर कोशिश करो
-                        logger.warning(
-                            "रिज़ंप्शन और भाषा सेटिंग के बिना दोबारा कोशिश कर रहे हैं"
-                        )
+                        logger.warning("रिज़ंप्शन और भाषा सेटिंग के बिना दोबारा कोशिश कर रहे हैं")
                         state["extras"] = False
                         state["speech"] = False
                         state["handle"] = None
@@ -909,9 +772,7 @@ async def live_websocket_endpoint(websocket: WebSocket):
                         quick_failures += 1
 
                         if quick_failures >= 3:
-                            logger.error(
-                                "बार-बार कनेक्शन नहीं बन पाया, रुक रहे हैं"
-                            )
+                            logger.error("बार-बार कनेक्शन नहीं बन पाया, रुक रहे हैं")
                             break
 
                 else:
@@ -925,6 +786,7 @@ async def live_websocket_endpoint(websocket: WebSocket):
                     break
 
             logger.info("Gemini से दोबारा जुड़ रहे हैं…")
+
             await asyncio.sleep(0.3)
 
     finally:
