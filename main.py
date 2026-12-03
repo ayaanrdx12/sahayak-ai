@@ -2529,81 +2529,98 @@ async def live_websocket_endpoint(websocket: WebSocket):
     except ValueError:
         pass
 
+
+    
     async def sender():
-        """Gemini की आवाज़ को डिवाइस तक छोटे टुकड़ों में, असली रफ़्तार से (थोड़ा आगे तक) भेजता है।"""
+        """Audio को छोटे safety buffer के साथ ESP32 तक लगातार भेजता है।"""
         t0 = 0.0
-        sent = 0.0   # अब तक भेजी आवाज़ कितने सेकंड की है
+        sent = 0.0
+
+        # कम latency और smooth playback के लिए सीमित buffer
+        buffer_sec = min(max(PREBUFFER_SEC, 0.10), 0.30)
+        target_bytes = max(FRAME, int(buffer_sec * BYTES_PER_SEC))
+        max_wait = min(max(PREBUFFER_MAX, 0.0), 0.30)
+
         try:
             while True:
                 kind, payload = await out_q.get()
 
+                # Text messages तुरंत भेजें
                 if kind == "text":
                     await websocket.send_text(payload)
+
+                    if payload == "interrupted":
+                        t0 = 0.0
+                        sent = 0.0
+
                     continue
 
-                for i in range(0, len(payload), FRAME):
-                    frame = payload[i:i + FRAME]
+                # Audio buffer तैयार करें
+                audio_buffer = bytearray(payload)
+                interrupted = False
+
+                # हर Audio batch में थोड़ा prebuffer जमा करें
+                deadline = time.monotonic() + max_wait
+
+                while len(audio_buffer) < target_bytes:
+                    remaining = deadline - time.monotonic()
+
+                    if remaining <= 0:
+                        break
+
+                    try:
+                        next_kind, next_payload = await asyncio.wait_for(
+                            out_q.get(),
+                            timeout=remaining
+                        )
+                    except asyncio.TimeoutError:
+                        break
+
+                    if next_kind == "text":
+                        await websocket.send_text(next_payload)
+
+                        if next_payload == "interrupted":
+                            interrupted = True
+                            break
+                    else:
+                        audio_buffer.extend(next_payload)
+
+                # Interrupt आने पर पुराने Audio को आगे न भेजें
+                if interrupted:
+                    audio_buffer.clear()
+                    t0 = 0.0
+                    sent = 0.0
+                    continue
+
+                # Audio को छोटे frames में सही रफ्तार से भेजें
+                for i in range(0, len(audio_buffer), FRAME):
+                    frame = audio_buffer[i:i + FRAME]
+
                     now = time.monotonic()
 
-                    # सब कुछ बज चुका हो (नया जवाब शुरू) तो घड़ी नए सिरे से शुरू
+                    # नया playback timeline शुरू करें
                     if sent == 0.0 or (now - t0) >= sent:
                         t0 = now
                         sent = 0.0
 
                     ahead = sent - (now - t0)
+
+                    # ESP32 को बहुत ज्यादा आगे Audio न भेजें
                     if ahead > lead:
                         await asyncio.sleep(ahead - lead)
 
                     await websocket.send_bytes(frame)
+
                     sent += len(frame) / BYTES_PER_SEC
 
         except asyncio.CancelledError:
             raise
+
         except Exception as e:
+            print(f"[SENDER ERROR] {type(e).__name__}: {e}")
+
             logger.info(f"डिवाइस को भेजना रुका: {e}")
-            client_gone.set()
-
-    reader = asyncio.create_task(read_client())
-    out_task = asyncio.create_task(sender())
-
-    quick_failures = 0
-    quota_hits = 0
-
-    try:
-        while not client_gone.is_set():
-
-            started = time.time()
-            state["last_error"] = ""
-            state["got_audio_logged"] = False
-
-            try:
-                async with client.aio.live.connect(
-                    model=LIVE_MODEL,
-                    config=build_config(
-                        state["handle"],
-                        state["extras"],
-                        realtime_config,
-                        speech_config if state["speech"] else None,
-                        transcribe=(device == "esp32"),
-                        tools=tools,
-                    ),
-                ) as session:
-
-                    logger.info(
-                        f"Connected to Gemini Live API ({LIVE_MODEL})"
-                        + (" (resumed)" if state["handle"] else "")
-                    )
-
-                    await run_session(
-                        session,
-                        out_q,
-                        audio_q,
-                        last_audio,
-                        state,
-                        client_gone,
-                    )
-
-            except Exception as e:
+            client_gone.set()  as e:
                 state["last_error"] = str(e)
                 logger.error(f"Gemini Live session error ({LIVE_MODEL}): {e}")
 
