@@ -2355,9 +2355,14 @@ async def run_session(session, out_q, audio_q, last_audio, state, client_gone):
                         logger.info("AI का जवाब पूरा हुआ")
                         state["turn_text"] = ""
                         state["emoji_sent"] = False
+                    if sc.model_turn:
+                        state["model_busy"] = True
 
-                     if sc.model_turn:   
-                         for part in sc.model_turn.parts:
+                    if getattr(sc, "turn_complete", False):
+                        state["model_busy"] = False
+
+                    if sc.model_turn:
+                        for part in sc.model_turn.parts:
                             audio = getattr(part, "inline_data", None)
 
                             if audio and audio.data:
@@ -2366,21 +2371,10 @@ async def run_session(session, out_q, audio_q, last_audio, state, client_gone):
 
                                 if previous is not None:
                                     gap = now_mono - previous
-                                    if gap > 0.12:
-                                        logger.warning(
-                                            f"GEMINI_AUDIO_GAP={gap:.3f}s"
-                                        )
+                                    if gap > 0.15:
+                                        print(f"[AUDIO GAP] {gap:.3f}s")
 
                                 state["last_gemini_audio_at"] = now_mono
-
-                                if not state.get("audio_format_logged"):
-                                    duration = len(audio.data) / BYTES_PER_SEC
-                                    logger.info(
-                                        f"GEMINI_AUDIO_FORMAT={audio.mime_type} | "
-                                        f"bytes={len(audio.data)} | "
-                                        f"duration={duration:.3f}s"
-                                    )
-                                    state["audio_format_logged"] = True
 
                                 out_q.put_nowait(("bin", audio.data))
 
