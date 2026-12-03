@@ -56,11 +56,16 @@ FRAME = 1920                                       # हर टुकड़ा =
 # (v13) असली समय से इतने सेकंड आगे तक भेजो। ESP32 का बफ़र 1.2 सेकंड का है, इसलिए 0.8 सुरक्षित है
 LEAD = float(os.getenv("AUDIO_LEAD", "0.8"))
 
+# हर नया जवाब शुरू होने पर इतने सेकंड की आवाज़ जमा होने तक रुको, फिर भेजो (0 = बंद)
+PREBUFFER_SEC = float(os.getenv("PREBUFFER_SEC", "0.4"))
+# जमा होने का इंतज़ार इससे ज़्यादा नहीं (सेकंड)
+PREBUFFER_MAX = float(os.getenv("PREBUFFER_MAX", "0.7"))
+
 # सेंसर का डेटा इतने सेकंड से पुराना हो जाए तो AI उसे "डेटा नहीं मिल रहा" मानेगा
 SENSOR_STALE_SEC = float(os.getenv("SENSOR_STALE_SEC", "20"))
 
 # 1 = सेंसर का डेटा AI की याद में चुपचाप डालो। इससे कनेक्शन में दिक्कत आए तो Render में SENSOR_CONTEXT=0 करें
-SENSOR_CONTEXT = os.getenv("SENSOR_CONTEXT", "1") == "1"
+SENSOR_CONTEXT = os.getenv("SENSOR_CONTEXT", "0") == "1"
 # AI की याद कम से कम इतने सेकंड के अंतर से अपडेट हो
 SENSOR_CONTEXT_EVERY = float(os.getenv("SENSOR_CONTEXT_EVERY", "5"))
 # मान कम से कम इतना बदले तभी AI की याद अपडेट करो (हल्के उतार-चढ़ाव से याद न भरे)
@@ -2351,14 +2356,33 @@ async def run_session(session, out_q, audio_q, last_audio, state, client_gone):
                         state["turn_text"] = ""
                         state["emoji_sent"] = False
 
-                    if sc.model_turn:
+                                      if sc.model_turn:
                         for part in sc.model_turn.parts:
-                            if part.inline_data:
-                                if not state.get("got_audio_logged"):
-                                    logger.info("Gemini से आवाज़ आना शुरू हुई")
-                                    state["got_audio_logged"] = True
-                                # आवाज़ सीधे नहीं भेजते; कतार में डालते हैं, भेजने वाला काम (sender) इसे रफ़्तार से भेजेगा
-                                out_q.put_nowait(("bin", part.inline_data.data))
+                            audio = getattr(part, "inline_data", None)
+
+                            if audio and audio.data:
+                                now_mono = time.monotonic()
+                                previous = state.get("last_gemini_audio_at")
+
+                                if previous is not None:
+                                    gap = now_mono - previous
+                                    if gap > 0.12:
+                                        logger.warning(
+                                            f"GEMINI_AUDIO_GAP={gap:.3f}s"
+                                        )
+
+                                state["last_gemini_audio_at"] = now_mono
+
+                                if not state.get("audio_format_logged"):
+                                    duration = len(audio.data) / BYTES_PER_SEC
+                                    logger.info(
+                                        f"GEMINI_AUDIO_FORMAT={audio.mime_type} | "
+                                        f"bytes={len(audio.data)} | "
+                                        f"duration={duration:.3f}s"
+                                    )
+                                    state["audio_format_logged"] = True
+
+                                out_q.put_nowait(("bin", audio.data))
 
             if not got_any:
                 await asyncio.sleep(0.05)
