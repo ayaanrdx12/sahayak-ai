@@ -2532,11 +2532,11 @@ async def live_websocket_endpoint(websocket: WebSocket):
 
     
     async def sender():
-        """Audio को छोटे safety buffer के साथ ESP32 तक लगातार भेजता है।"""
+        """Audio को छोटा safety buffer देकर ESP32 तक सही रफ्तार से भेजता है।"""
         t0 = 0.0
         sent = 0.0
 
-        # कम latency और smooth playback के लिए सीमित buffer
+        # Buffer को सीमित रखें ताकि आवाज़ smooth रहे और delay बहुत न बढ़े।
         buffer_sec = min(max(PREBUFFER_SEC, 0.10), 0.30)
         target_bytes = max(FRAME, int(buffer_sec * BYTES_PER_SEC))
         max_wait = min(max(PREBUFFER_MAX, 0.0), 0.30)
@@ -2545,82 +2545,110 @@ async def live_websocket_endpoint(websocket: WebSocket):
             while True:
                 kind, payload = await out_q.get()
 
-                # Text messages तुरंत भेजें
+                # Text / control messages को तुरंत भेजें।
                 if kind == "text":
                     await websocket.send_text(payload)
-
                     if payload == "interrupted":
                         t0 = 0.0
                         sent = 0.0
-
                     continue
 
-                # Audio buffer तैयार करें
+                # आने वाले audio chunks को थोड़ी देर के लिए जोड़ें।
                 audio_buffer = bytearray(payload)
                 interrupted = False
-
-                # हर Audio batch में थोड़ा prebuffer जमा करें
                 deadline = time.monotonic() + max_wait
 
                 while len(audio_buffer) < target_bytes:
                     remaining = deadline - time.monotonic()
-
                     if remaining <= 0:
                         break
 
                     try:
                         next_kind, next_payload = await asyncio.wait_for(
                             out_q.get(),
-                            timeout=remaining
+                            timeout=remaining,
                         )
                     except asyncio.TimeoutError:
                         break
 
                     if next_kind == "text":
                         await websocket.send_text(next_payload)
-
                         if next_payload == "interrupted":
                             interrupted = True
                             break
                     else:
                         audio_buffer.extend(next_payload)
 
-                # Interrupt आने पर पुराने Audio को आगे न भेजें
+                # बीच में interrupt आए तो पुराने जवाब का audio न भेजें।
                 if interrupted:
                     audio_buffer.clear()
                     t0 = 0.0
                     sent = 0.0
                     continue
 
-                # Audio को छोटे frames में सही रफ्तार से भेजें
+                # जमा audio को 40 ms frames में paced तरीके से भेजें।
                 for i in range(0, len(audio_buffer), FRAME):
                     frame = audio_buffer[i:i + FRAME]
-
                     now = time.monotonic()
 
-                    # नया playback timeline शुरू करें
                     if sent == 0.0 or (now - t0) >= sent:
                         t0 = now
                         sent = 0.0
 
                     ahead = sent - (now - t0)
-
-                    # ESP32 को बहुत ज्यादा आगे Audio न भेजें
                     if ahead > lead:
                         await asyncio.sleep(ahead - lead)
 
                     await websocket.send_bytes(frame)
-
                     sent += len(frame) / BYTES_PER_SEC
 
         except asyncio.CancelledError:
             raise
-
         except Exception as e:
-            print(f"[SENDER ERROR] {type(e).__name__}: {e}")
-
             logger.info(f"डिवाइस को भेजना रुका: {e}")
-            client_gone.set()  as e:
+            client_gone.set()
+
+    reader = asyncio.create_task(read_client())
+    out_task = asyncio.create_task(sender())
+
+    quick_failures = 0
+    quota_hits = 0
+
+    try:
+        while not client_gone.is_set():
+
+            started = time.time()
+            state["last_error"] = ""
+            state["got_audio_logged"] = False
+
+            try:
+                async with client.aio.live.connect(
+                    model=LIVE_MODEL,
+                    config=build_config(
+                        state["handle"],
+                        state["extras"],
+                        realtime_config,
+                        speech_config if state["speech"] else None,
+                        transcribe=(device == "esp32"),
+                        tools=tools,
+                    ),
+                ) as session:
+
+                    logger.info(
+                        f"Connected to Gemini Live API ({LIVE_MODEL})"
+                        + (" (resumed)" if state["handle"] else "")
+                    )
+
+                    await run_session(
+                        session,
+                        out_q,
+                        audio_q,
+                        last_audio,
+                        state,
+                        client_gone,
+                    )
+
+            except Exception as e:
                 state["last_error"] = str(e)
                 logger.error(f"Gemini Live session error ({LIVE_MODEL}): {e}")
 
@@ -2632,13 +2660,10 @@ async def live_websocket_endpoint(websocket: WebSocket):
                 quick_failures = 0
 
             err = state["last_error"].lower()
-
             is_quota = ("1011" in err) or ("quota" in err) or ("429" in err)
 
             if is_quota:
-
                 quota_hits += 1
-
                 if quota_hits > 6:
                     logger.error("Gemini का कोटा खत्म है, रुक रहे हैं।")
                     break
@@ -2651,29 +2676,24 @@ async def live_websocket_endpoint(websocket: WebSocket):
                     break
 
             else:
-
                 quota_hits = 0
 
                 if time.time() - started < 4:
-
                     if state["extras"] or state["speech"]:
-                        # जल्दी टूटा: एक्स्ट्रा सेटिंग (रिज़ंप्शन, भाषा) हटाकर कोशिश करो
+                        # जल्दी टूटा: एक्स्ट्रा सेटिंग (रिज़ंप्शन, भाषा) हटाकर कोशिश करो।
                         logger.warning("रिज़ंप्शन और भाषा सेटिंग के बिना दोबारा कोशिश कर रहे हैं")
                         state["extras"] = False
                         state["speech"] = False
                         state["handle"] = None
-
                     else:
                         quick_failures += 1
-
                         if quick_failures >= 3:
                             logger.error("बार-बार कनेक्शन नहीं बन पाया, रुक रहे हैं")
                             break
-
                 else:
                     quick_failures = 0
 
-            # पुरानी आवाज़ साफ़ करो
+            # पुरानी आवाज़ साफ़ करो।
             while not audio_q.empty():
                 try:
                     audio_q.get_nowait()
@@ -2681,11 +2701,9 @@ async def live_websocket_endpoint(websocket: WebSocket):
                     break
 
             logger.info("Gemini से दोबारा जुड़ रहे हैं…")
-
             await asyncio.sleep(0.3)
 
     finally:
-
         reader.cancel()
         out_task.cancel()
 
