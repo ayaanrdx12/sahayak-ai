@@ -2356,8 +2356,8 @@ async def run_session(session, out_q, audio_q, last_audio, state, client_gone):
                         state["turn_text"] = ""
                         state["emoji_sent"] = False
 
-                                      if sc.model_turn:
-                        for part in sc.model_turn.parts:
+                     if sc.model_turn:   
+                         for part in sc.model_turn.parts:
                             audio = getattr(part, "inline_data", None)
 
                             if audio and audio.data:
