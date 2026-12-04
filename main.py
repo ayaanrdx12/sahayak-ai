@@ -3,6 +3,8 @@ import json
 import os
 import time
 import logging
+import math
+import struct
 from contextlib import AsyncExitStack
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from google import genai
@@ -30,6 +32,7 @@ app = FastAPI(title="Krishi Mitra AI Voice Backend")
 # ======================================================================
 LIVE_MODEL = os.getenv("LIVE_MODEL", "gemini-3.8-live").strip() or "gemini-3.8-live"
 
+# v20: ESP32 startup greeting, serial audio input, mic diagnostics and response watchdog.
 # v19: Automatic model fallback (one Gemini session at a time).
 # Render: LIVE_FALLBACK_MODELS is optional; set to an empty string to disable fallback.
 LIVE_FALLBACK_MODELS = os.getenv(
@@ -42,6 +45,22 @@ LIVE_MODELS = tuple(dict.fromkeys(
 LIVE_CONNECT_TIMEOUT = max(1.0, float(os.getenv("LIVE_CONNECT_TIMEOUT", "15")))
 LIVE_MAX_FAILURES = max(1, int(os.getenv("LIVE_MAX_FAILURES", str(len(LIVE_MODELS) * 2))))
 LIVE_STABLE_SEC = max(30.0, float(os.getenv("LIVE_STABLE_SEC", "60")))
+STARTUP_GREETING = os.getenv("STARTUP_GREETING", "1") == "1"
+STARTUP_AUDIO_TIMEOUT = max(5.0, float(os.getenv("STARTUP_AUDIO_TIMEOUT", "15")))
+MIC_GAP_SEC = max(0.5, float(os.getenv("MIC_GAP_SEC", "0.8")))
+MIC_WARN_SEC = max(5.0, float(os.getenv("MIC_WARN_SEC", "12")))
+MIC_RESPONSE_TIMEOUT = max(8.0, float(os.getenv("MIC_RESPONSE_TIMEOUT", "20")))
+MIC_RMS_THRESHOLD = max(1, int(os.getenv("MIC_RMS_THRESHOLD", "250")))
+MIC_TRACE = os.getenv("MIC_TRACE", "1") == "1"
+
+
+def pcm_rms(data):
+    # ESP32 protocol: signed little-endian PCM16, mono, 16000 Hz.
+    n = len(data) // 2
+    if not n:
+        return 0
+    samples = struct.iter_unpack("<h", data[:n * 2])
+    return int(math.sqrt(sum(v * v for (v,) in samples) / n))
 
 
 def clear_queue(queue):
@@ -1568,24 +1587,94 @@ async def root():
     }
 
 
-async def run_session(session, out_q, audio_q, last_audio, state, client_gone):
+async def run_session(session, out_q, audio_q, last_audio, state, client_gone, current_model):
     """Gemini connection manager."""
 
-    async def send_audio():
-        while True:
-            data = await audio_q.get()
-            await session.send_realtime_input(
-                audio=types.Blob(data=data, mime_type="audio/pcm;rate=16000")
-            )
+    send_lock = asyncio.Lock()
+    session_started = time.monotonic()
+    # Keep the original silence behavior on the older models; Gemini 4 uses
+    # the documented audio_stream_end signal when actual audio stops arriving.
+    use_stream_end = current_model.removeprefix("models/").startswith("gemini-4-live")
+    state.update(session_mic_bytes=0, session_audio_bytes=0, session_output_at=0.0,
+                 speech_pending_at=0.0, last_voiced_at=0.0, voiced_seconds=0.0,
+                 startup_pending_at=0.0, response_watchdog=False)
 
-    async def keepalive():
-        # आवाज़ न आ रही हो तो असली रफ़्तार से चुप्पी भरो, ताकि Gemini को बोलना रुकना ठीक से पता चले
+    async def send_audio():
+        stream_open = False
+        last_sent = time.monotonic()
+        # A real spoken greeting also tests the cloud-to-speaker path before
+        # assuming the device microphone is broken. Only for ESP32, once per connection.
+        if (state.get("device") == "esp32" and STARTUP_GREETING
+                and not state.get("startup_audio_received")):
+            state["startup_pending_at"] = time.monotonic()
+            async with send_lock:
+                await session.send_realtime_input(text=(
+                    "यह डिवाइस का स्टार्टअप संदेश है। अभी सिर्फ यह छोटा वाक्य "
+                    "आवाज में बोलिए: नमस्कार! कृषि मित्र AI तैयार है। आप बोल सकते हैं। "
+                    "इसके बाद चुप रहकर किसान की बात सुनिए।"
+                ))
+            logger.info("[STARTUP GREETING SENT] %s", current_model)
+
         while True:
-            await asyncio.sleep(KA_EVERY)
-            if time.time() - last_audio["t"] > KA_IDLE:
+            try:
+                data = await asyncio.wait_for(audio_q.get(), timeout=KA_EVERY)
+            except asyncio.TimeoutError:
+                now = time.monotonic()
+                if use_stream_end:
+                    if stream_open and now - last_sent >= MIC_GAP_SEC:
+                        async with send_lock:
+                            await session.send_realtime_input(audio_stream_end=True)
+                        stream_open = False
+                        if MIC_TRACE:
+                            logger.info("[MIC STREAM END] %s", current_model)
+                elif time.time() - last_audio["t"] > KA_IDLE:
+                    async with send_lock:
+                        await session.send_realtime_input(
+                            audio=types.Blob(data=SILENCE, mime_type="audio/pcm;rate=16000")
+                        )
+                continue
+
+            if not data or len(data) % 2:
+                continue
+            async with send_lock:
                 await session.send_realtime_input(
-                    audio=types.Blob(data=SILENCE, mime_type="audio/pcm;rate=16000")
+                    audio=types.Blob(data=data, mime_type="audio/pcm;rate=16000")
                 )
+            last_sent = time.monotonic()
+            stream_open = True
+            first = state["session_mic_bytes"] == 0
+            state["session_mic_bytes"] += len(data)
+            if first:
+                logger.info("[MIC FORWARDED] %s | %d bytes", current_model, len(data))
+            # A conservative signal-level check is used for diagnosis/watchdog,
+            # not to discard audio or replace Gemini's own speech detection.
+            if state.get("device") == "esp32" and pcm_rms(data) >= MIC_RMS_THRESHOLD:
+                state["last_voiced_at"] = last_sent
+                if not state.get("model_busy") and not state.get("startup_pending_at"):
+                    state["voiced_seconds"] += len(data) / 32000.0
+                    if state["voiced_seconds"] >= 0.25 and not state["speech_pending_at"]:
+                        state["speech_pending_at"] = last_sent
+
+    async def audio_watchdog():
+        warned_no_mic = False
+        while True:
+            await asyncio.sleep(1)
+            now = time.monotonic()
+            if state.get("device") != "esp32":
+                continue
+            if (not warned_no_mic and not state["session_mic_bytes"]
+                    and now - session_started >= MIC_WARN_SEC):
+                logger.warning("[MIC MISSING] No PCM audio received from ESP32; check firmware/mute/I2S. Sensor traffic is not microphone audio.")
+                warned_no_mic = True
+            pending = state.get("startup_pending_at", 0)
+            if pending and now - pending >= STARTUP_AUDIO_TIMEOUT:
+                state["response_watchdog"] = True
+                raise TimeoutError("Startup greeting produced no audio; switching model")
+            pending = state.get("speech_pending_at", 0)
+            last_voice = state.get("last_voiced_at", 0)
+            if pending and last_voice and now - max(pending, last_voice) >= MIC_RESPONSE_TIMEOUT:
+                state["response_watchdog"] = True
+                raise TimeoutError("Microphone signal forwarded but no audible model response; switching model")
 
     async def feed_sensor_context():
         # सेंसर का डेटा AI की याद में डालता है। turn_complete=False = AI इस पर बोलना शुरू नहीं करता
@@ -1605,13 +1694,14 @@ async def run_session(session, out_q, audio_q, last_audio, state, client_gone):
                 continue
             if not sensors_changed(sent, current):
                 continue
-            await session.send_client_content(
-                turns=types.Content(
-                    role="user",
-                    parts=[types.Part(text=sensor_context_text(state))],
-                ),
-                turn_complete=False,
-            )
+            async with send_lock:
+                await session.send_client_content(
+                    turns=types.Content(
+                        role="user",
+                        parts=[types.Part(text=sensor_context_text(state))],
+                    ),
+                    turn_complete=False,
+                )
             sent, sent_at = current, now
             if DEBUG_HEAR:
                 logger.info(f"AI की याद में सेंसर डेटा डाला: {current}")
@@ -1649,12 +1739,14 @@ async def run_session(session, out_q, audio_q, last_audio, state, client_gone):
                         frs.append(
                             types.FunctionResponse(id=fc.id, name=fc.name, response=result)
                         )
-                    await session.send_tool_response(function_responses=frs)
+                    async with send_lock:
+                        await session.send_tool_response(function_responses=frs)
 
                 sc = response.server_content
 
                 if sc:
                     if getattr(sc, "interrupted", False):
+                        state["audio_epoch"] += 1
                         # पुरानी बची आवाज़ फेंक दो
                         while not out_q.empty():
                             try:
@@ -1717,7 +1809,19 @@ async def run_session(session, out_q, audio_q, last_audio, state, client_gone):
 
                                 state["last_gemini_audio_at"] = now_mono
 
-                                out_q.put_nowait(("bin", audio.data))
+                                # Ignore tiny keepalive-like output; do not count it
+                                # as a successful spoken reply for the watchdog.
+                                if len(audio.data) >= 2:
+                                    if not state["session_audio_bytes"]:
+                                        logger.info("[AUDIO RECEIVED] %s | %d bytes | %s", current_model, len(audio.data), getattr(audio, "mime_type", None))
+                                    state["session_audio_bytes"] += len(audio.data)
+                                    state["session_output_at"] = now_mono
+                                    if pcm_rms(audio.data) >= 20:
+                                        state["startup_audio_received"] = True
+                                        state["startup_pending_at"] = 0.0
+                                        state["speech_pending_at"] = 0.0
+                                        state["voiced_seconds"] = 0.0
+                                    out_q.put_nowait(("bin", audio.data))
 
             if not got_any:
                 empty_receives += 1
@@ -1727,7 +1831,7 @@ async def run_session(session, out_q, audio_q, last_audio, state, client_gone):
 
     tasks = [
         asyncio.create_task(send_audio()),
-        asyncio.create_task(keepalive()),
+        asyncio.create_task(audio_watchdog()),
         asyncio.create_task(receive_from_gemini()),
     ]
 
@@ -1809,7 +1913,7 @@ async def live_websocket_endpoint(websocket: WebSocket):
         "sensor_t": 0.0,      # वह डेटा कब आया
     }
 
-    stats = {"bytes": 0, "t": time.time()}
+    stats = {"bytes": 0, "t": time.time(), "total": 0, "peak_rms": 0, "odd_logged": False}
 
     async def read_client():
         try:
@@ -1830,12 +1934,26 @@ async def live_websocket_endpoint(websocket: WebSocket):
                 data = msg.get("bytes")
 
                 if data is not None:
+                    if not data:
+                        continue
+                    if len(data) % 2:
+                        if not stats["odd_logged"]:
+                            logger.warning("[MIC FORMAT] Odd-length PCM packet (%d bytes); expected PCM16", len(data))
+                            stats["odd_logged"] = True
+                        continue
+                    if stats["total"] == 0:
+                        logger.info("[MIC RECEIVED] %d bytes | RMS=%d", len(data), pcm_rms(data))
+                    stats["total"] += len(data)
+                    if MIC_TRACE:
+                        stats["peak_rms"] = max(stats["peak_rms"], pcm_rms(data))
                     last_audio["t"] = time.time()
                     last_audio["mic"] = last_audio["t"]
 
                     stats["bytes"] += len(data)
                     if time.time() - stats["t"] > 5:
-                        logger.info(f"डिवाइस से पिछले 5 सेकंड में {stats['bytes']} बाइट आवाज़ मिली")
+                        if MIC_TRACE:
+                            logger.info("[MIC STATS] bytes=%d | peak_RMS=%d | total=%d", stats["bytes"], stats["peak_rms"], stats["total"])
+                        stats["peak_rms"] = 0
                         stats["bytes"] = 0
                         stats["t"] = time.time()
 
@@ -1957,6 +2075,9 @@ async def live_websocket_endpoint(websocket: WebSocket):
                         sent = 0.0
                         break
                     await websocket.send_bytes(frame)
+                    if not state.get("speaker_logged"):
+                        state["speaker_logged"] = True
+                        logger.info("[SPEAKER SENT] %d bytes to %s", len(frame), device or "app")
                     sent += len(frame) / BYTES_PER_SEC
 
         except asyncio.CancelledError:
@@ -1979,6 +2100,7 @@ async def live_websocket_endpoint(websocket: WebSocket):
             state["last_error"] = ""
             state["go_away"] = False
             state["got_audio_logged"] = False
+            state["speaker_logged"] = False
             state["last_gemini_audio_at"] = None
             connected_at = None
 
@@ -2006,7 +2128,7 @@ async def live_websocket_endpoint(websocket: WebSocket):
                     )
                     if not client_gone.is_set():
                         await run_session(
-                            session, out_q, audio_q, last_audio, state, client_gone,
+                            session, out_q, audio_q, last_audio, state, client_gone, current_model,
                         )
             except Exception as e:
                 state["last_error"] = str(e) or type(e).__name__
@@ -2024,7 +2146,8 @@ async def live_websocket_endpoint(websocket: WebSocket):
             state["audio_epoch"] += 1
             clear_queue(audio_q)
             clear_queue(out_q)
-            out_q.put_nowait(("text", "interrupted"))
+            if state.get("speaker_logged"):
+                out_q.put_nowait(("text", "interrupted"))
             state["turn_text"] = ""
             state["emoji_sent"] = False
             state["model_busy"] = False
