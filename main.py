@@ -3,6 +3,7 @@ import json
 import os
 import time
 import logging
+from contextlib import AsyncExitStack
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from google import genai
 from google.genai import types
@@ -27,7 +28,37 @@ app = FastAPI(title="Krishi Mitra AI Voice Backend")
 #  3) ESP32 से बहुत देर तक कुछ न आए तो कनेक्शन बंद माना जाता है।
 #  4) Logs में दिखता है कि ESP32 क्यों दोबारा जुड़ा ("ESP32 की जानकारी")।
 # ======================================================================
-LIVE_MODEL = os.getenv("LIVE_MODEL", "gemini-3.8-live").strip()
+LIVE_MODEL = os.getenv("LIVE_MODEL", "gemini-3.8-live").strip() or "gemini-3.8-live"
+
+# v19: Automatic model fallback (one Gemini session at a time).
+# Render: LIVE_FALLBACK_MODELS is optional; set to an empty string to disable fallback.
+LIVE_FALLBACK_MODELS = os.getenv(
+    "LIVE_FALLBACK_MODELS",
+    "gemini-4-live,gemini-3.8-live-extended-thinking,gemini-3.1-flash-live-preview",
+)
+LIVE_MODELS = tuple(dict.fromkeys(
+    [LIVE_MODEL] + [m.strip() for m in LIVE_FALLBACK_MODELS.split(",") if m.strip()]
+))
+LIVE_CONNECT_TIMEOUT = max(1.0, float(os.getenv("LIVE_CONNECT_TIMEOUT", "15")))
+LIVE_MAX_FAILURES = max(1, int(os.getenv("LIVE_MAX_FAILURES", str(len(LIVE_MODELS) * 2))))
+LIVE_STABLE_SEC = max(30.0, float(os.getenv("LIVE_STABLE_SEC", "60")))
+
+
+def clear_queue(queue):
+    while True:
+        try:
+            queue.get_nowait()
+        except asyncio.QueueEmpty:
+            return
+
+
+def is_config_error(error):
+    error = error.lower()
+    return any(word in error for word in (
+        "invalid argument", "invalid_argument", "invalid configuration", "unsupported config",
+        "unknown field", "unexpected keyword", "validation error", "not supported",
+    )) and not any(word in error for word in ("model", "quota", "429", "not found"))
+
 
 # चुप्पी भरना: आवाज़ 0.25 सेकंड न आए तो 100 ms चुप्पी भेजो (असली रफ़्तार से)
 KA_EVERY = 0.1
@@ -1586,11 +1617,13 @@ async def run_session(session, out_q, audio_q, last_audio, state, client_gone):
                 logger.info(f"AI की याद में सेंसर डेटा डाला: {current}")
 
     async def receive_from_gemini():
+        empty_receives = 0
         while True:
             got_any = False
 
             async for response in session.receive():
                 got_any = True
+                empty_receives = 0
 
                 upd = getattr(response, "session_resumption_update", None)
                 if upd and upd.resumable and upd.new_handle:
@@ -1600,6 +1633,7 @@ async def run_session(session, out_q, audio_q, last_audio, state, client_gone):
                     logger.info("Gemini सेटअप पूरा हुआ")
 
                 if getattr(response, "go_away", None):
+                    state["go_away"] = True
                     logger.info("Gemini: कनेक्शन जल्द बंद होगा, दोबारा जुड़ेंगे")
 
                 # खेत के सेंसर का टूल: AI ने डेटा माँगा तो ताज़ा डेटा लौटाओ
@@ -1669,7 +1703,10 @@ async def run_session(session, out_q, audio_q, last_audio, state, client_gone):
                         for part in sc.model_turn.parts:
                             audio = getattr(part, "inline_data", None)
 
-                            if audio and audio.data:
+                            if audio and audio.data and (
+                                not getattr(audio, "mime_type", None)
+                                or audio.mime_type.startswith("audio/")
+                            ):
                                 now_mono = time.monotonic()
                                 previous = state.get("last_gemini_audio_at")
 
@@ -1683,6 +1720,9 @@ async def run_session(session, out_q, audio_q, last_audio, state, client_gone):
                                 out_q.put_nowait(("bin", audio.data))
 
             if not got_any:
+                empty_receives += 1
+                if empty_receives >= 3:
+                    raise ConnectionError("Gemini receive stream closed")
                 await asyncio.sleep(0.05)
 
     tasks = [
@@ -1714,10 +1754,13 @@ async def run_session(session, out_q, audio_q, last_audio, state, client_gone):
                 if exc:
                     state["last_error"] = str(exc)
                     logger.error(f"Gemini कनेक्शन टूटा: {exc}")
+                elif not client_gone.is_set():
+                    state["last_error"] = "Gemini session task ended"
 
     finally:
         for t in tasks + [gone]:
             t.cancel()
+        await asyncio.gather(*tasks, gone, return_exceptions=True)
 
 
 @app.websocket("/ws/live")
@@ -1755,6 +1798,7 @@ async def live_websocket_endpoint(websocket: WebSocket):
 
     state = {
         "handle": None,
+        "audio_epoch": 0,
         "extras": True,
         "speech": True,
         "last_error": "",
@@ -1858,6 +1902,7 @@ async def live_websocket_endpoint(websocket: WebSocket):
                     continue
 
                 # आने वाले audio chunks को थोड़ी देर के लिए जोड़ें।
+                epoch = state["audio_epoch"]
                 audio_buffer = bytearray(payload)
                 interrupted = False
                 deadline = time.monotonic() + max_wait
@@ -1892,6 +1937,10 @@ async def live_websocket_endpoint(websocket: WebSocket):
 
                 # जमा audio को 40 ms frames में paced तरीके से भेजें।
                 for i in range(0, len(audio_buffer), FRAME):
+                    if epoch != state["audio_epoch"]:
+                        t0 = 0.0
+                        sent = 0.0
+                        break
                     frame = audio_buffer[i:i + FRAME]
                     now = time.monotonic()
 
@@ -1903,6 +1952,10 @@ async def live_websocket_endpoint(websocket: WebSocket):
                     if ahead > lead:
                         await asyncio.sleep(ahead - lead)
 
+                    if epoch != state["audio_epoch"]:
+                        t0 = 0.0
+                        sent = 0.0
+                        break
                     await websocket.send_bytes(frame)
                     sent += len(frame) / BYTES_PER_SEC
 
@@ -1915,101 +1968,103 @@ async def live_websocket_endpoint(websocket: WebSocket):
     reader = asyncio.create_task(read_client())
     out_task = asyncio.create_task(sender())
 
-    quick_failures = 0
-    quota_hits = 0
+    # Keep ESP32/browser WebSocket alive while the cloud model reconnects.
+    model_index = 0
+    failures = 0
+    compatibility_retries = set()
 
     try:
         while not client_gone.is_set():
-
-            started = time.time()
+            current_model = LIVE_MODELS[model_index]
             state["last_error"] = ""
+            state["go_away"] = False
             state["got_audio_logged"] = False
+            state["last_gemini_audio_at"] = None
+            connected_at = None
 
+            logger.info(f"[LIVE CONNECT] Trying {current_model}")
             try:
-                async with client.aio.live.connect(
-                    model=LIVE_MODEL,
-                    config=build_config(
-                        state["handle"],
-                        state["extras"],
-                        realtime_config,
-                        speech_config if state["speech"] else None,
-                        transcribe=(device == "esp32"),
-                        tools=tools,
-                    ),
-                ) as session:
-
+                async with AsyncExitStack() as stack:
+                    session = await asyncio.wait_for(
+                        stack.enter_async_context(client.aio.live.connect(
+                            model=current_model,
+                            config=build_config(
+                                state["handle"],
+                                state["extras"],
+                                realtime_config,
+                                speech_config if state["speech"] else None,
+                                transcribe=(device == "esp32"),
+                                tools=tools,
+                            ),
+                        )),
+                        timeout=LIVE_CONNECT_TIMEOUT,
+                    )
+                    connected_at = time.monotonic()
                     logger.info(
-                        f"Connected to Gemini Live API ({LIVE_MODEL})"
+                        f"[LIVE CONNECTED] {current_model}"
                         + (" (resumed)" if state["handle"] else "")
                     )
-
-                    await run_session(
-                        session,
-                        out_q,
-                        audio_q,
-                        last_audio,
-                        state,
-                        client_gone,
-                    )
-
+                    if not client_gone.is_set():
+                        await run_session(
+                            session, out_q, audio_q, last_audio, state, client_gone,
+                        )
             except Exception as e:
-                state["last_error"] = str(e)
-                logger.error(f"Gemini Live session error ({LIVE_MODEL}): {e}")
+                state["last_error"] = str(e) or type(e).__name__
+                logger.warning(f"[LIVE ERROR] {current_model}: {state['last_error']}")
 
             if client_gone.is_set():
                 break
 
-            if time.time() - started > 20:
-                quota_hits = 0
-                quick_failures = 0
+            duration = (time.monotonic() - connected_at) if connected_at is not None else 0.0
+            if duration >= LIVE_STABLE_SEC:
+                failures = 0
+            failures += 1
 
-            err = state["last_error"].lower()
-            is_quota = ("1011" in err) or ("quota" in err) or ("429" in err)
+            # Do not play or replay audio from a failed session in the new session.
+            state["audio_epoch"] += 1
+            clear_queue(audio_q)
+            clear_queue(out_q)
+            out_q.put_nowait(("text", "interrupted"))
+            state["turn_text"] = ""
+            state["emoji_sent"] = False
+            state["model_busy"] = False
 
-            if is_quota:
-                quota_hits += 1
-                if quota_hits > 6:
-                    logger.error("Gemini का कोटा खत्म है, रुक रहे हैं।")
-                    break
+            if failures >= LIVE_MAX_FAILURES:
+                logger.error(f"[LIVE STOP] Retry limit reached ({failures})")
+                break
 
-                wait = min(3 * quota_hits, 15)
-                logger.warning(f"कोटा सीमा: {wait} सेकंड रुककर दोबारा जुड़ेंगे")
-                await sleep_unless_gone(client_gone, wait)
-
-                if client_gone.is_set():
-                    break
-
+            err = state["last_error"] or "Session ended"
+            # For a planned provider rotation, resume the SAME model when possible.
+            if state["go_away"] and state["handle"] and duration >= LIVE_STABLE_SEC:
+                logger.info(f"[LIVE RESUME] {current_model}")
+                wait = 0.3
+            # Try once without optional resumption/speech settings if config is rejected.
+            elif current_model not in compatibility_retries and is_config_error(err):
+                compatibility_retries.add(current_model)
+                state["extras"] = False
+                state["speech"] = False
+                state["handle"] = None
+                logger.warning(f"[LIVE CONFIG RETRY] {current_model}")
+                wait = 0.5
             else:
-                quota_hits = 0
+                model_index = (model_index + 1) % len(LIVE_MODELS)
+                next_model = LIVE_MODELS[model_index]
+                # Resumption handles belong to the old model/session, never share them.
+                state["handle"] = None
+                state["extras"] = True
+                state["speech"] = True
+                logger.warning(f"[LIVE FALLBACK] {current_model} -> {next_model} | {err}")
+                # Back off when returning to the beginning of the fallback list.
+                wait = min(2.0 * failures, 15.0) if model_index == 0 else 0.5
 
-                if time.time() - started < 4:
-                    if state["extras"] or state["speech"]:
-                        # जल्दी टूटा: एक्स्ट्रा सेटिंग (रिज़ंप्शन, भाषा) हटाकर कोशिश करो।
-                        logger.warning("रिज़ंप्शन और भाषा सेटिंग के बिना दोबारा कोशिश कर रहे हैं")
-                        state["extras"] = False
-                        state["speech"] = False
-                        state["handle"] = None
-                    else:
-                        quick_failures += 1
-                        if quick_failures >= 3:
-                            logger.error("बार-बार कनेक्शन नहीं बन पाया, रुक रहे हैं")
-                            break
-                else:
-                    quick_failures = 0
-
-            # पुरानी आवाज़ साफ़ करो।
-            while not audio_q.empty():
-                try:
-                    audio_q.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-
-            logger.info("Gemini से दोबारा जुड़ रहे हैं…")
-            await asyncio.sleep(0.3)
+            await sleep_unless_gone(client_gone, wait)
+            # Discard speech captured during the reconnect delay rather than replaying it.
+            clear_queue(audio_q)
 
     finally:
         reader.cancel()
         out_task.cancel()
+        await asyncio.gather(reader, out_task, return_exceptions=True)
 
         if device_key and active_devices.get(device_key) is client_gone:
             del active_devices[device_key]
